@@ -35,21 +35,52 @@ class MStructEngine:
         self.dm_neg_buffer: List[float] = []
         self.adx_buffer: List[float] = []
         
-        # HMM Parameters (Frozen Baseline)
+        # HMM State
         self.states = ["UPTREND", "DOWNTREND", "RANGE", "BREAKOUT_UP", "BREAKOUT_DOWN", "INDETERMINATE"]
         self.pi = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0]) # Start as INDETERMINATE
-        self.A = np.eye(6) * 0.9 + 0.02 # Static transition matrix
-        self.A = self.A / self.A.sum(axis=1)[:, None]
         
-        # HMM Emission Parameters (Externally Configured - No Fabrication)
+        # HMM Parameters (Externally Configured - No Fabrication)
+        self.A = None
+        self.means = None
+        self.covs = None
+        self.hmm_ready = False
+        
         if hmm_params:
-            self.means = np.array(hmm_params['means'])
-            self.covs = [np.array(c) for c in hmm_params['covs']]
-            self.hmm_ready = True
-        else:
-            self.means = None
-            self.covs = None
-            self.hmm_ready = False
+            self.hmm_ready = self._validate_hmm_params(hmm_params)
+
+    def _validate_hmm_params(self, params: Dict) -> bool:
+        """
+        Strictly validate HMM parameters according to the engineering contract.
+        Returns True if all parameters are valid, False otherwise.
+        """
+        try:
+            # 1. Transition Matrix A (6x6)
+            A = np.array(params['A'], dtype=np.float64)
+            if A.shape != (6, 6): return False
+            if not np.all(np.isfinite(A)): return False
+            if np.any(A < 0): return False
+            if not np.allclose(A.sum(axis=1), 1.0, atol=1e-6): return False
+            
+            # 2. Gaussian Means (6 regimes x 6 features)
+            means = np.array(params['means'], dtype=np.float64)
+            if means.shape != (6, 6): return False
+            if not np.all(np.isfinite(means)): return False
+            
+            # 3. Gaussian Covariances (6 regimes x 6x6 matrices)
+            covs = [np.array(c, dtype=np.float64) for c in params['covs']]
+            if len(covs) != 6: return False
+            for c in covs:
+                if c.shape != (6, 6): return False
+                if not np.all(np.isfinite(c)): return False
+                # Must be positive definite for likelihood calculation (determinant > 0)
+                if np.linalg.det(c) <= 0: return False
+            
+            self.A = A
+            self.means = means
+            self.covs = covs
+            return True
+        except (KeyError, ValueError, np.linalg.LinAlgError, TypeError):
+            return False
 
     def process_bar(self, bar: Dict) -> Dict:
         """Process a single closed bar and return state update."""
@@ -57,7 +88,7 @@ class MStructEngine:
         if self.bars and bar['time'] <= self.bars[-1]['time']:
             return self._generate_output(bar, error="Chronological error")
             
-        # 2. Indicators (Computed before appending current bar for leakage protection)
+        # 2. Indicators
         self._update_indicators(bar)
         
         # Capture support/resistance from bar t-1 for feature extraction (Leakage Protection)
@@ -67,7 +98,7 @@ class MStructEngine:
         self.bars.append(bar)
         t = len(self.bars) - 1
         
-        # 3. Swing Detection (Confirmed at index i = t - N_swing)
+        # 3. Swing Detection
         if t >= 2 * self.n_swing:
             self._detect_swings(t - self.n_swing)
             
@@ -76,10 +107,10 @@ class MStructEngine:
         if t >= self.n_warmup:
             event = self._update_structure(bar)
             
-        # 5. Feature Extraction (Using prev levels for f3)
+        # 5. Feature Extraction
         f = self._extract_features(bar, event, prev_support, prev_resistance)
         
-        # 6. HMM Inference
+        # 6. HMM Inference (Only if parameters are valid and warm-up is complete)
         if t >= self.n_warmup and self.hmm_ready:
             self._hmm_step(f)
         else:
@@ -103,7 +134,6 @@ class MStructEngine:
         tr = max(h - l, abs(h - prev_bar['close']), abs(l - prev_bar['close']))
         self.tr_buffer.append(tr)
         
-        # DM calculation
         up_move = h - prev_bar['high']
         down_move = prev_bar['low'] - l
         
@@ -112,7 +142,6 @@ class MStructEngine:
         self.dm_pos_buffer.append(dm_pos)
         self.dm_neg_buffer.append(dm_neg)
         
-        # Wilder's Smoothing for ATR, DI+, DI-
         if len(self.tr_buffer) == 14:
             self.atr = sum(self.tr_buffer) / 14
             self.smooth_dm_pos = sum(self.dm_pos_buffer) / 14
@@ -124,7 +153,6 @@ class MStructEngine:
             self.smooth_dm_neg = (self.smooth_dm_neg * 13 + dm_neg) / 14
             self.atr_buffer.append(self.atr)
             
-            # Calculate ADX
             if self.atr > 0:
                 di_pos = 100 * (self.smooth_dm_pos / self.atr)
                 di_neg = 100 * (self.smooth_dm_neg / self.atr)
@@ -207,8 +235,10 @@ class MStructEngine:
         likelihoods = []
         for k in range(6):
             diff = f - self.means[k]
-            exponent = -0.5 * np.dot(diff, np.dot(np.linalg.inv(self.covs[k]), diff))
-            l = np.exp(exponent) / (np.sqrt((2 * np.pi)**6 * np.linalg.det(self.covs[k])))
+            inv_cov = np.linalg.inv(self.covs[k])
+            det_cov = np.linalg.det(self.covs[k])
+            exponent = -0.5 * np.dot(diff, np.dot(inv_cov, diff))
+            l = np.exp(exponent) / (np.sqrt((2 * np.pi)**6 * det_cov))
             likelihoods.append(l)
         self.pi = pred * np.array(likelihoods)
         self.pi = np.clip(self.pi, 1e-10, 1.0)
@@ -217,16 +247,11 @@ class MStructEngine:
     def _generate_output(self, bar: Dict, event: int = 0, error: str = None) -> Dict:
         regime_idx = np.argmax(self.pi)
         entropy = max(0.0, -float(np.sum(self.pi * np.log2(self.pi + 1e-12))))
-        
-        # KeyLevels mapping
         last_sh = next((s for s in reversed(self.confirmed_swings) if s['type'] == 'SH'), None)
         last_sl = next((s for s in reversed(self.confirmed_swings) if s['type'] == 'SL'), None)
-        
-        # StrategyBias derivation
         allow_long = self.active_trend >= 0
         allow_short = self.active_trend <= 0
         prefer_mean_reversion = self.active_trend == 0
-        
         output = {
             "instrument_id": bar.get("instrument_id", "UNKNOWN"),
             "timeframe": bar.get("timeframe", "H1"),
@@ -243,17 +268,14 @@ class MStructEngine:
             "allow_short": allow_short,
             "prefer_mean_reversion": prefer_mean_reversion
         }
-        
         if event != 0:
             output["alert"] = {
                 "type": "BOS" if abs(event) == 1 else "CHoCH",
                 "direction": "BULLISH" if event > 0 else "BEARISH",
                 "price": bar['close']
             }
-        
         if error:
             output["error"] = error
-            
         return output
 
     def serialize(self) -> Dict:
@@ -262,5 +284,6 @@ class MStructEngine:
             "pi": self.pi.tolist(),
             "support": self.support,
             "resistance": self.resistance,
-            "confirmed_swings": self.confirmed_swings
+            "confirmed_swings": self.confirmed_swings,
+            "hmm_ready": self.hmm_ready
         }

@@ -8,7 +8,7 @@ class MStructEngine:
     Strictly conforms to Step 03 Algorithm Specification.
     """
     
-    def __init__(self, tick_size: float, n_warmup: int = 100, n_swing: int = 3, gamma_bos: float = 0.2):
+    def __init__(self, tick_size: float, n_warmup: int = 100, n_swing: int = 3, gamma_bos: float = 0.2, hmm_params: Optional[Dict] = None):
         if tick_size <= 0:
             raise ValueError("TickSize metadata is required and must be positive.")
         
@@ -31,6 +31,8 @@ class MStructEngine:
         # Indicators
         self.tr_buffer: List[float] = []
         self.atr_buffer: List[float] = []
+        self.dm_pos_buffer: List[float] = []
+        self.dm_neg_buffer: List[float] = []
         self.adx_buffer: List[float] = []
         
         # HMM Parameters (Frozen Baseline)
@@ -39,9 +41,15 @@ class MStructEngine:
         self.A = np.eye(6) * 0.9 + 0.02 # Static transition matrix
         self.A = self.A / self.A.sum(axis=1)[:, None]
         
-        # Frozen Emission Parameters (Placeholders for Step 03A resolution)
-        self.means = np.zeros((6, 6))
-        self.covs = [np.eye(6) for _ in range(6)]
+        # HMM Emission Parameters (Externally Configured - No Fabrication)
+        if hmm_params:
+            self.means = np.array(hmm_params['means'])
+            self.covs = [np.array(c) for c in hmm_params['covs']]
+            self.hmm_ready = True
+        else:
+            self.means = None
+            self.covs = None
+            self.hmm_ready = False
 
     def process_bar(self, bar: Dict) -> Dict:
         """Process a single closed bar and return state update."""
@@ -72,15 +80,14 @@ class MStructEngine:
         f = self._extract_features(bar, event, prev_support, prev_resistance)
         
         # 6. HMM Inference
-        if t >= self.n_warmup:
+        if t >= self.n_warmup and self.hmm_ready:
             self._hmm_step(f)
         else:
             self.pi = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
         
-        return self._generate_output(bar)
+        return self._generate_output(bar, event=event)
 
     def _update_indicators(self, bar: Dict):
-        # Handle zero-range candle (Guard against division by zero)
         h, l = bar['high'], bar['low']
         if h == l:
             h += self.tick_size / 2
@@ -88,40 +95,60 @@ class MStructEngine:
 
         if not self.bars:
             self.tr_buffer.append(h - l)
+            self.dm_pos_buffer.append(0.0)
+            self.dm_neg_buffer.append(0.0)
             return
 
         prev_bar = self.bars[-1]
         tr = max(h - l, abs(h - prev_bar['close']), abs(l - prev_bar['close']))
         self.tr_buffer.append(tr)
         
-        # ATR (Wilder's)
+        # DM calculation
+        up_move = h - prev_bar['high']
+        down_move = prev_bar['low'] - l
+        
+        dm_pos = up_move if up_move > down_move and up_move > 0 else 0.0
+        dm_neg = down_move if down_move > up_move and down_move > 0 else 0.0
+        self.dm_pos_buffer.append(dm_pos)
+        self.dm_neg_buffer.append(dm_neg)
+        
+        # Wilder's Smoothing for ATR, DI+, DI-
         if len(self.tr_buffer) == 14:
-            self.atr_buffer.append(sum(self.tr_buffer) / 14)
+            self.atr = sum(self.tr_buffer) / 14
+            self.smooth_dm_pos = sum(self.dm_pos_buffer) / 14
+            self.smooth_dm_neg = sum(self.dm_neg_buffer) / 14
+            self.atr_buffer.append(self.atr)
         elif len(self.tr_buffer) > 14:
-            self.atr_buffer.append((self.atr_buffer[-1] * 13 + tr) / 14)
-
-        # ADX (Baseline Trend Strength)
-        self.adx_buffer.append(50.0)
+            self.atr = (self.atr * 13 + tr) / 14
+            self.smooth_dm_pos = (self.smooth_dm_pos * 13 + dm_pos) / 14
+            self.smooth_dm_neg = (self.smooth_dm_neg * 13 + dm_neg) / 14
+            self.atr_buffer.append(self.atr)
+            
+            # Calculate ADX
+            if self.atr > 0:
+                di_pos = 100 * (self.smooth_dm_pos / self.atr)
+                di_neg = 100 * (self.smooth_dm_neg / self.atr)
+                dx = 100 * abs(di_pos - di_neg) / (di_pos + di_neg) if (di_pos + di_neg) > 0 else 0.0
+                
+                if not self.adx_buffer:
+                    self.adx = dx
+                    self.adx_buffer.append(self.adx)
+                else:
+                    self.adx = (self.adx * 13 + dx) / 14
+                    self.adx_buffer.append(self.adx)
 
     def _detect_swings(self, i: int):
         n = self.n_swing
         target_high = self.bars[i]['high']
         target_low = self.bars[i]['low']
-        
         is_sh = True
         is_sl = True
-        
-        # Symmetric confirmation window (N bars before and after)
         for j in range(i - n, i + n + 1):
             if i == j: continue
-            # Tie-breaking: earlier index wins
             if self.bars[j]['high'] >= target_high:
-                if self.bars[j]['high'] > target_high or j < i:
-                    is_sh = False
+                if self.bars[j]['high'] > target_high or j < i: is_sh = False
             if self.bars[j]['low'] <= target_low:
-                if self.bars[j]['low'] < target_low or j < i:
-                    is_sl = False
-        
+                if self.bars[j]['low'] < target_low or j < i: is_sl = False
         if is_sh:
             self.confirmed_swings.append({'type': 'SH', 'index': i, 'price': target_high})
             self.resistance = target_high
@@ -131,22 +158,15 @@ class MStructEngine:
 
     def _update_structure(self, bar: Dict) -> int:
         if not self.atr_buffer: return 0
-        
         delta = self.gamma_bos * self.atr_buffer[-1]
         close = bar['close']
         event = 0
-        
-        # Event Logic
         choch_bull = self.active_trend == -1 and self.sh_key and close > self.sh_key['price'] + delta
         choch_bear = self.active_trend == 1 and self.sl_key and close < self.sl_key['price'] - delta
-        
         last_sh = next((s for s in reversed(self.confirmed_swings) if s['type'] == 'SH'), None)
         last_sl = next((s for s in reversed(self.confirmed_swings) if s['type'] == 'SL'), None)
-        
         bos_bull = self.active_trend >= 0 and last_sh and close > last_sh['price'] + delta
         bos_bear = self.active_trend <= 0 and last_sl and close < last_sl['price'] - delta
-
-        # Priority: CHoCH overrides BOS
         if choch_bull:
             self.active_trend = 1
             event = 2
@@ -157,8 +177,6 @@ class MStructEngine:
             event = 1
         elif bos_bear:
             event = -1
-        
-        # Update structural keys (MSTRUCT-11 Step 03 definitions)
         if self.active_trend == 1:
             if not self.sh_max or bar['high'] > self.sh_max['price']:
                 self.sh_max = {'price': bar['high'], 'index': len(self.bars)-1}
@@ -167,70 +185,76 @@ class MStructEngine:
             if not self.sl_min or bar['low'] < self.sl_min['price']:
                 self.sl_min = {'price': bar['low'], 'index': len(self.bars)-1}
                 self.sh_key = next((s for s in reversed(self.confirmed_swings) if s['type'] == 'SH' and s['index'] < self.sl_min['index']), None)
-                
         return event
 
     def _extract_features(self, bar: Dict, event: int, prev_support: float, prev_resistance: float) -> np.ndarray:
-        # f1: HH Ratio (last 10 closed bars)
-        f1 = sum(1 for i in range(max(0, len(self.bars)-11), len(self.bars)-1) 
-                 if self.bars[i+1]['high'] > self.bars[i]['high']) / 10.0
-        
-        # f2: HL Ratio
-        f2 = sum(1 for i in range(max(0, len(self.bars)-11), len(self.bars)-1) 
-                 if self.bars[i+1]['low'] > self.bars[i]['low']) / 10.0
-        
-        # f3: Range Pos (Locked to confirmed levels at t-1)
+        f1 = sum(1 for i in range(max(0, len(self.bars)-11), len(self.bars)-1) if self.bars[i+1]['high'] > self.bars[i]['high']) / 10.0
+        f2 = sum(1 for i in range(max(0, len(self.bars)-11), len(self.bars)-1) if self.bars[i+1]['low'] > self.bars[i]['low']) / 10.0
         denom = prev_resistance - prev_support
         f3 = (bar['close'] - prev_support) / denom if denom > 0 else 0.5
-        
-        # f4: Slope (Linear regression over last 5 confirmed swings)
         if len(self.confirmed_swings) >= 5:
             y = [s['price'] for s in self.confirmed_swings[-5:]]
             x = list(range(5))
-            slope = np.polyfit(x, np.log(y), 1)[0]
-            f4 = slope * 100 
+            f4 = np.polyfit(x, np.log(y), 1)[0] * 100 
         else:
             f4 = 0.0
-        
-        # f5: ADX Normalization
         f5 = self.adx_buffer[-1] / 100.0 if self.adx_buffer else 0.5
-        
-        # f6: Structural Event Encoding (Signed Categorical)
         f6 = float(event)
-        
         return np.array([f1, f2, f3, f4, f5, f6])
 
     def _hmm_step(self, f: np.ndarray):
-        # 1. Prediction Step
         pred = self.pi @ self.A
-        
-        # 2. Correction Step (Multivariate Gaussian Likelihood)
         likelihoods = []
         for k in range(6):
             diff = f - self.means[k]
-            # Precision float64 arithmetic
             exponent = -0.5 * np.dot(diff, np.dot(np.linalg.inv(self.covs[k]), diff))
             l = np.exp(exponent) / (np.sqrt((2 * np.pi)**6 * np.linalg.det(self.covs[k])))
             likelihoods.append(l)
-            
         self.pi = pred * np.array(likelihoods)
-        self.pi = np.clip(self.pi, 1e-10, 1.0) # Numerical stability
+        self.pi = np.clip(self.pi, 1e-10, 1.0)
         self.pi = self.pi / self.pi.sum()
 
-    def _generate_output(self, bar: Dict, error: str = None) -> Dict:
+    def _generate_output(self, bar: Dict, event: int = 0, error: str = None) -> Dict:
         regime_idx = np.argmax(self.pi)
-        # Shannon Entropy: -sum(p * log2(p))
         entropy = max(0.0, -float(np.sum(self.pi * np.log2(self.pi + 1e-12))))
         
-        return {
+        # KeyLevels mapping
+        last_sh = next((s for s in reversed(self.confirmed_swings) if s['type'] == 'SH'), None)
+        last_sl = next((s for s in reversed(self.confirmed_swings) if s['type'] == 'SL'), None)
+        
+        # StrategyBias derivation
+        allow_long = self.active_trend >= 0
+        allow_short = self.active_trend <= 0
+        prefer_mean_reversion = self.active_trend == 0
+        
+        output = {
             "instrument_id": bar.get("instrument_id", "UNKNOWN"),
-            "timeframe": bar.get("timeframe", "H1"), # Default to H1 for schema compliance
+            "timeframe": bar.get("timeframe", "H1"),
             "timestamp": bar["time"],
             "belief_vector": self.pi.tolist(),
             "entropy": entropy,
             "regime_label": self.states[regime_idx],
-            "confidence": float(np.max(self.pi))
+            "confidence": float(np.max(self.pi)),
+            "support": self.support,
+            "resistance": self.resistance,
+            "bos_up": last_sh['price'] if last_sh else None,
+            "bos_down": last_sl['price'] if last_sl else None,
+            "allow_long": allow_long,
+            "allow_short": allow_short,
+            "prefer_mean_reversion": prefer_mean_reversion
         }
+        
+        if event != 0:
+            output["alert"] = {
+                "type": "BOS" if abs(event) == 1 else "CHoCH",
+                "direction": "BULLISH" if event > 0 else "BEARISH",
+                "price": bar['close']
+            }
+        
+        if error:
+            output["error"] = error
+            
+        return output
 
     def serialize(self) -> Dict:
         return {

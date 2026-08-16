@@ -34,6 +34,8 @@ class MStructEngine:
         self.dm_pos_buffer: List[float] = []
         self.dm_neg_buffer: List[float] = []
         self.adx_buffer: List[float] = []
+        self.volume_buffer: List[float] = []
+        self.volume_sma: Optional[float] = None
         
         # HMM State
         self.states = ["UPTREND", "DOWNTREND", "RANGE", "BREAKOUT_UP", "BREAKOUT_DOWN", "INDETERMINATE"]
@@ -85,9 +87,41 @@ class MStructEngine:
     def process_bar(self, bar: Dict) -> Dict:
         """Process a single closed bar and return state update."""
         # 1. Validation
-        if self.bars and bar['time'] <= self.bars[-1]['time']:
+        if not self._is_valid_ohlcv(bar):
+            return self._generate_output(bar, error="Invalid OHLCV")
+        if self.bars and bar['time'] < self.bars[-1]['time']:
             return self._generate_output(bar, error="Chronological error")
-            
+
+        if self.bars and bar['time'] == self.bars[-1]['time']:
+            history = self.bars[:-1] + [bar]
+            self._reset_runtime_state()
+            output = None
+            for replay_bar in history:
+                output = self._process_accepted_bar(replay_bar)
+            return output
+
+        return self._process_accepted_bar(bar)
+
+    def _reset_runtime_state(self):
+        self.bars = []
+        self.confirmed_swings = []
+        self.active_trend = 0
+        self.sh_max = None
+        self.sl_min = None
+        self.sl_key = None
+        self.sh_key = None
+        self.support = 0.0
+        self.resistance = 0.0
+        self.tr_buffer = []
+        self.atr_buffer = []
+        self.dm_pos_buffer = []
+        self.dm_neg_buffer = []
+        self.adx_buffer = []
+        self.volume_buffer = []
+        self.volume_sma = None
+        self.pi = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+
+    def _process_accepted_bar(self, bar: Dict) -> Optional[Dict]:
         # 2. Indicators
         self._update_indicators(bar)
         
@@ -115,11 +149,26 @@ class MStructEngine:
             self._hmm_step(f)
         else:
             self.pi = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
-        
+
+        if t < self.n_warmup:
+            return None
+
         return self._generate_output(bar, event=event)
+
+    def _is_valid_ohlcv(self, bar: Dict) -> bool:
+        try:
+            values = [bar['open'], bar['high'], bar['low'], bar['close'], bar['volume']]
+            if not all(np.isfinite(value) for value in values):
+                return False
+            return bar['high'] >= bar['low']
+        except (KeyError, TypeError):
+            return False
 
     def _update_indicators(self, bar: Dict):
         h, l = bar['high'], bar['low']
+        self.volume_buffer.append(float(bar['volume']))
+        if len(self.volume_buffer) >= 20:
+            self.volume_sma = sum(self.volume_buffer[-20:]) / 20.0
         if h == l:
             h += self.tick_size / 2
             l -= self.tick_size / 2
@@ -221,9 +270,12 @@ class MStructEngine:
         denom = prev_resistance - prev_support
         f3 = (bar['close'] - prev_support) / denom if denom > 0 else 0.5
         if len(self.confirmed_swings) >= 5:
-            y = [s['price'] for s in self.confirmed_swings[-5:]]
+            y = np.array([s['price'] for s in self.confirmed_swings[-5:]], dtype=np.float64)
             x = list(range(5))
-            f4 = np.polyfit(x, np.log(y), 1)[0] * 100 
+            log_prices = np.log(y)
+            slope = np.polyfit(x, log_prices, 1)[0]
+            std_log_prices = float(np.std(log_prices))
+            f4 = slope / std_log_prices if std_log_prices > 0.0 else 0.0
         else:
             f4 = 0.0
         f5 = self.adx_buffer[-1] / 100.0 if self.adx_buffer else 0.5

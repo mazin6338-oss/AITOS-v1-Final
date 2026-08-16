@@ -78,8 +78,7 @@ class TestMStructEngine(unittest.TestCase):
         results2 = [engine2.process_bar(b) for b in bars]
         
         for r1, r2 in zip(results1, results2):
-            self.assertEqual(r1["belief_vector"], r2["belief_vector"])
-            self.assertEqual(r1["regime_label"], r2["regime_label"])
+            self.assertEqual(r1, r2)
 
     def test_adx_non_constant(self):
         # Trending bars
@@ -111,6 +110,91 @@ class TestMStructEngine(unittest.TestCase):
                 self.assertEqual(len(self.engine.confirmed_swings), 0)
             else:
                 self.assertEqual(len(self.engine.confirmed_swings), 1)
+
+    def test_invalid_ohlcv_is_skipped_without_state_mutation(self):
+        self.engine.process_bar(self.generate_bar(0, 1.0, 1.1, 0.9, 1.0))
+        state_before = self.engine.serialize()
+
+        invalid_range = self.generate_bar(1, 1.0, 0.9, 1.1, 1.0)
+        result = self.engine.process_bar(invalid_range)
+
+        self.assertEqual(result["error"], "Invalid OHLCV")
+        self.assertEqual(result["regime_label"], "INDETERMINATE")
+        self.assertEqual(self.engine.serialize(), state_before)
+
+        invalid_nan = self.generate_bar(1, 1.0, 1.1, 0.9, float('nan'))
+        result = self.engine.process_bar(invalid_nan)
+
+        self.assertEqual(result["error"], "Invalid OHLCV")
+        self.assertEqual(self.engine.serialize(), state_before)
+
+    def test_duplicate_timestamp_replaces_latest_bar_deterministically(self):
+        engine = MStructEngine(tick_size=0.0001, hmm_params=self.valid_params)
+        original_bars = [self.generate_bar(i, 1.0, 1.1, 0.9, 1.0) for i in range(101)]
+        for bar in original_bars:
+            engine.process_bar(bar)
+
+        replacement = self.generate_bar(100, 1.0, 1.3, 0.8, 1.2)
+        replacement_result = engine.process_bar(replacement)
+
+        replay_engine = MStructEngine(tick_size=0.0001, hmm_params=self.valid_params)
+        replay_bars = original_bars[:-1] + [replacement]
+        for bar in replay_bars:
+            replay_result = replay_engine.process_bar(bar)
+
+        self.assertIsInstance(replacement_result, dict)
+        self.assertEqual(replacement_result, replay_result)
+        self.assertEqual(engine.serialize(), replay_engine.serialize())
+        self.assertEqual(engine.bars[-1], replacement)
+
+    def test_out_of_order_bar_is_rejected_without_state_mutation(self):
+        for i in range(101):
+            self.engine.process_bar(self.generate_bar(i, 1.0, 1.1, 0.9, 1.0))
+        state_before = self.engine.serialize()
+
+        out_of_order = self.generate_bar(99, 1.0, 1.2, 0.8, 1.1)
+        out_of_order_result = self.engine.process_bar(out_of_order)
+
+        self.assertEqual(out_of_order_result["error"], "Chronological error")
+        self.assertEqual(self.engine.serialize(), state_before)
+
+    def test_volume_sma_uses_the_latest_twenty_closed_bars(self):
+        for i, volume in enumerate(range(1, 21)):
+            self.engine.process_bar(self.generate_bar(i, 1.0, 1.1, 0.9, 1.0, v=volume))
+        self.assertAlmostEqual(self.engine.volume_sma, sum(range(1, 21)) / 20.0)
+
+        self.engine.process_bar(self.generate_bar(20, 1.0, 1.1, 0.9, 1.0, v=40))
+        expected = sum(list(range(2, 21)) + [40]) / 20.0
+        self.assertAlmostEqual(self.engine.volume_sma, expected)
+
+    def test_warmup_requires_one_hundred_consumed_bars_before_hmm_inference(self):
+        engine = MStructEngine(tick_size=0.0001, hmm_params=self.valid_params)
+        for i in range(100):
+            result = engine.process_bar(self.generate_bar(i, 1.0, 1.1, 0.9, 1.0))
+        self.assertIsNone(result)
+        self.assertEqual(engine.pi.tolist(), [0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+
+        result = engine.process_bar(self.generate_bar(100, 1.0, 1.1, 0.9, 1.0))
+        self.assertIsInstance(result, dict)
+        self.assertNotEqual(result["belief_vector"], [0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+
+    def test_f4_uses_z_scored_log_price_slope_and_zero_variance_guard(self):
+        prices = np.array([1.0, 1.1, 1.3, 1.6, 2.0], dtype=np.float64)
+        self.engine.confirmed_swings = [
+            {'type': 'SH', 'index': i, 'price': float(price)}
+            for i, price in enumerate(prices)
+        ]
+        features = self.engine._extract_features(self.generate_bar(0, 1.0, 1.1, 0.9, 1.0), 0, 0.0, 0.0)
+        log_prices = np.log(prices)
+        expected = np.polyfit(range(5), log_prices, 1)[0] / np.std(log_prices)
+        self.assertAlmostEqual(features[3], expected)
+
+        self.engine.confirmed_swings = [
+            {'type': 'SH', 'index': i, 'price': 1.0}
+            for i in range(5)
+        ]
+        features = self.engine._extract_features(self.generate_bar(0, 1.0, 1.1, 0.9, 1.0), 0, 0.0, 0.0)
+        self.assertEqual(features[3], 0.0)
 
 if __name__ == '__main__':
     unittest.main()

@@ -31,12 +31,13 @@ AITOS-v1/
 ```
 
 ## Current Status
-The repository is in the **Architecture Freeze (v2.0)** state. This structure serves as the canonical engineering framework for all future development.
+The repository is in the **Architecture Freeze (v2.0)** state and in Sprint 1. AITOS-MSTRUCT-11 is the only module with code so far; see [PROJECT_STATUS.md](./PROJECT_STATUS.md).
 
 ## Core Documents
 - [Master Architecture](./00_Architecture/AITOS_Master_Architecture.md)
 - [Module Index](./00_Architecture/MODULE_INDEX.md)
-- [Development Roadmap](./00_Architecture/DEVELOPMENT_ROADMAP.md)
+- [Development Roadmap](./00_Architecture/ROADMAP.md)
+- [Project Status](./PROJECT_STATUS.md)
 
 ## License
 This project is licensed under the [LICENSE](LICENSE).

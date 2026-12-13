@@ -2,7 +2,7 @@
 Architecture Version: 2.0
 Release: Canonical v2
 Status: Approved
-Last Updated: 2026-07-25
+Last Updated: 2026-12-13
 ---
 
 # Project Roadmap: AITOS v2 Development Sprints
@@ -26,6 +26,21 @@ Last Updated: 2026-07-25
 ## 1. Introduction
 This document outlines the official development roadmap for the AITOS v2 project, structured into sequential Sprints. Each Sprint focuses on delivering a set of functionalities, building upon the foundational layers of the system. The roadmap is a living document and will be updated as the project progresses.
 
+This is the single canonical roadmap. It replaces the former root `ROADMAP.md` and `00_Architecture/DEVELOPMENT_ROADMAP.md`. Sprints follow strict dependency order so that each layer can be built and tested without stubs for downstream modules. Per-module status lives in [`PROJECT_STATUS.md`](../PROJECT_STATUS.md).
+
+### Module Delivery Phases
+Every module in every Sprint passes through the same phases. A Sprint is complete only when all its modules reach the phase the Sprint targets. Each phase maps to an evidence level in [`EVIDENCE_MODEL.md`](EVIDENCE_MODEL.md).
+
+| Phase | Work | Evidence Level reached |
+|---|---|---|
+| 1. Architecture Design | Place the module in the system architecture, data flows and dependencies. | E0 → E1 |
+| 2. Module Specification | Functional and non-functional requirements, interfaces (`INTERFACE.md`, `06_Interfaces`), data structures, algorithms. | E1 → E2 |
+| 3. Python Implementation | Source code following `07_Standards/Coding_Standards.md`, with unit tests. | E3 |
+| 4. Integration | Connect to upstream and downstream modules; unit and integration tests pass reproducibly. | E4 |
+| 5. Backtesting | Historical tests: profitability, risk, max drawdown, robustness, overfitting checks. | E5 |
+| 6. Paper Trading | Run on live data in simulation; validate stability and error handling. | E6 |
+| 7. Live Trading | Deploy with real capital under continuous monitoring. | E7 |
+
 ## 2. Sprint Overview
 
 | Sprint | Goal | Status | Progress |
@@ -34,7 +49,7 @@ This document outlines the official development roadmap for the AITOS v2 project
 | Sprint 0.1 | Interface & Standards Foundation | Implemented | 100% |
 | Sprint 0.2 | Enhanced Traceability & AI Governance | Implemented | 100% |
 | Sprint 0.3 | Architecture Fitness Validation & Freeze | Implemented | 100% |
-| Sprint 1 | Build Market Analysis Capabilities | Implemented | 100% |
+| Sprint 1 | Build Market Analysis Capabilities | In Progress | 1/8 modules implemented (E3), 0/8 tested (E4) |
 | Sprint 2 | Create Context & Alpha Engines | Planned | 0% |
 | Sprint 3 | Build Risk Evaluation & Constraints | Planned | 0% |
 | Sprint 4 | Construct Optimal Portfolios | Planned | 0% |
@@ -72,8 +87,9 @@ This document outlines the official development roadmap for the AITOS v2 project
 
 ### Sprint 1: Market Foundations
 **Goal:** Build all market analysis capabilities necessary to produce a unified market context.
-**Status:** Implemented
-**Progress:** 100%
+**Status:** In Progress
+**Progress:** Implemented: 1/8 (MSTRUCT-11, E3). Specs drafted: 4/8 (E1). Spec outline only: 3/8 (E0). Tested to E4: 0/8.
+**Next:** MSTRUCT-11 Step 06, CI test runs and integration tests (E4); algorithm specifications for the four drafted modules (E2); full specifications for MEF-07, SESSION-10 and SMC.
 **Modules:** AITOS-MICRO-08, AITOS-EXOTC-09, AITOS-SESSION-10, AITOS-MEF-07, AITOS-MSTRUCT-11, AITOS-CTA-12, AITOS-WYCKOFF-13, AITOS-SMC.
 
 ### Sprint 2: Decision Layer

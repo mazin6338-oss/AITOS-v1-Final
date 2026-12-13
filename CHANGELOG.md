@@ -7,6 +7,16 @@ Last Updated: 2026-07-25
 
 # سجل التغييرات (CHANGELOG)
 
+## [0.2.1] - 2026-12-13
+
+### تغيير
+- تصحيح حالات الوحدات في `PROJECT_STATUS.md` و `MODULE_INDEX.md` وفق مستويات الأدلة (E0–E7): MSTRUCT-11 هي الوحدة الوحيدة المنفذة (E3)، وأربع وحدات مواصفاتها مكتوبة (E1)، والبقية E0.
+- تصحيح حالة Sprint 1 في `00_Architecture/ROADMAP.md` من "Implemented 100%" إلى "In Progress".
+- اعتماد `00_Architecture/ROADMAP.md` خارطة طريق وحيدة، مع إضافة مراحل تسليم الوحدة (من `ROADMAP.md` السابق في الجذر).
+
+### أزيل
+- `ROADMAP.md` في الجذر و `00_Architecture/DEVELOPMENT_ROADMAP.md` (مكررة ومتعارضة).
+
 ## [0.2.0] - 2026-07-25
 
 ### أضيف

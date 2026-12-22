@@ -25,9 +25,11 @@ class MStructEngine:
         self.sl_min: Optional[Dict] = None
         self.sl_key: Optional[Dict] = None
         self.sh_key: Optional[Dict] = None
+        self.broken_sh_index: Optional[int] = None # Index of the last swing high already broken (BOS/CHoCH)
+        self.broken_sl_index: Optional[int] = None # Index of the last swing low already broken (BOS/CHoCH)
         self.support: float = 0.0
         self.resistance: float = 0.0
-        
+
         # Indicators
         self.tr_buffer: List[float] = []
         self.atr_buffer: List[float] = []
@@ -110,6 +112,8 @@ class MStructEngine:
         self.sl_min = None
         self.sl_key = None
         self.sh_key = None
+        self.broken_sh_index = None
+        self.broken_sl_index = None
         self.support = 0.0
         self.resistance = 0.0
         self.tr_buffer = []
@@ -238,22 +242,42 @@ class MStructEngine:
         delta = self.gamma_bos * self.atr_buffer[-1]
         close = bar['close']
         event = 0
-        choch_bull = self.active_trend == -1 and self.sh_key and close > self.sh_key['price'] + delta
-        choch_bear = self.active_trend == 1 and self.sl_key and close < self.sl_key['price'] - delta
         last_sh = next((s for s in reversed(self.confirmed_swings) if s['type'] == 'SH'), None)
         last_sl = next((s for s in reversed(self.confirmed_swings) if s['type'] == 'SL'), None)
-        bos_bull = self.active_trend >= 0 and last_sh and close > last_sh['price'] + delta
-        bos_bear = self.active_trend <= 0 and last_sl and close < last_sl['price'] - delta
+        # A confirmed swing can be broken at most once (Step 03 Sec. 9, A1 correction).
+        sh_breakable = last_sh is not None and last_sh['index'] != self.broken_sh_index
+        sl_breakable = last_sl is not None and last_sl['index'] != self.broken_sl_index
+        choch_bull = self.active_trend == -1 and self.sh_key is not None and close > self.sh_key['price'] + delta
+        choch_bear = self.active_trend == 1 and self.sl_key is not None and close < self.sl_key['price'] - delta
+        bos_bull = self.active_trend >= 0 and sh_breakable and close > last_sh['price'] + delta
+        bos_bear = self.active_trend <= 0 and sl_breakable and close < last_sl['price'] - delta
+        new_trend = self.active_trend
         if choch_bull:
-            self.active_trend = 1
+            new_trend = 1
             event = 2
         elif choch_bear:
-            self.active_trend = -1
+            new_trend = -1
             event = -2
         elif bos_bull:
             event = 1
+            if self.active_trend == 0:
+                new_trend = 1 # Trend initiation: RANGE -> UPTREND (Step 03 Sec. 8)
         elif bos_bear:
             event = -1
+            if self.active_trend == 0:
+                new_trend = -1 # Trend initiation: RANGE -> DOWNTREND (Step 03 Sec. 8)
+        # Mark the swings this close has broken so they cannot emit again.
+        if event > 0 and last_sh is not None and close > last_sh['price'] + delta:
+            self.broken_sh_index = last_sh['index']
+        if event < 0 and last_sl is not None and close < last_sl['price'] - delta:
+            self.broken_sl_index = last_sl['index']
+        if new_trend != self.active_trend:
+            # Trend change: restart extreme and key-swing tracking from this bar.
+            self.active_trend = new_trend
+            self.sh_max = None
+            self.sl_min = None
+            self.sh_key = None
+            self.sl_key = None
         if self.active_trend == 1:
             if not self.sh_max or bar['high'] > self.sh_max['price']:
                 self.sh_max = {'price': bar['high'], 'index': len(self.bars)-1}
@@ -284,15 +308,19 @@ class MStructEngine:
 
     def _hmm_step(self, f: np.ndarray):
         pred = self.pi @ self.A
-        likelihoods = []
+        # Log-space correction (Step 03 Sec. 13): avoids underflow when every
+        # Gaussian likelihood is far below the smallest positive float64.
+        log_lik = np.empty(6)
         for k in range(6):
             diff = f - self.means[k]
-            inv_cov = np.linalg.inv(self.covs[k])
-            det_cov = np.linalg.det(self.covs[k])
-            exponent = -0.5 * np.dot(diff, np.dot(inv_cov, diff))
-            l = np.exp(exponent) / (np.sqrt((2 * np.pi)**6 * det_cov))
-            likelihoods.append(l)
-        self.pi = pred * np.array(likelihoods)
+            _, logdet = np.linalg.slogdet(self.covs[k])
+            mahalanobis = float(diff @ np.linalg.solve(self.covs[k], diff))
+            log_lik[k] = -0.5 * (mahalanobis + logdet + 6 * np.log(2 * np.pi))
+        with np.errstate(divide='ignore'):
+            log_post = np.log(pred) + log_lik
+        log_post -= np.max(log_post)
+        self.pi = np.exp(log_post)
+        self.pi = self.pi / self.pi.sum()
         self.pi = np.clip(self.pi, 1e-10, 1.0)
         self.pi = self.pi / self.pi.sum()
 
@@ -337,5 +365,7 @@ class MStructEngine:
             "support": self.support,
             "resistance": self.resistance,
             "confirmed_swings": self.confirmed_swings,
+            "broken_sh_index": self.broken_sh_index,
+            "broken_sl_index": self.broken_sl_index,
             "hmm_ready": self.hmm_ready
         }

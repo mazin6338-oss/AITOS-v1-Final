@@ -196,5 +196,122 @@ class TestMStructEngine(unittest.TestCase):
         features = self.engine._extract_features(self.generate_bar(0, 1.0, 1.1, 0.9, 1.0), 0, 0.0, 0.0)
         self.assertEqual(features[3], 0.0)
 
+    # --- A1 correction regression tests (ALGORITHM_DECISIONS.md Sec. 6) ---
+
+    def _range_bars(self, n=130):
+        """Oscillating range around 1.10 that confirms swing highs and lows."""
+        bars = []
+        for i in range(n):
+            x = 1.10 + 0.002 * np.sin(i / 2.0)
+            bars.append(self.generate_bar(i, x, x + 0.001, x - 0.001, x))
+        return bars
+
+    def _alerts(self, outputs):
+        return [(i, o["alert"]["type"], o["alert"]["direction"])
+                for i, o in enumerate(outputs) if o and "alert" in o]
+
+    def test_bos_from_range_initiates_trend(self):
+        outputs = [self.engine.process_bar(b) for b in self._range_bars(100)]
+        self.assertEqual(self.engine.active_trend, 0)
+        # Break decisively above the range.
+        for i in range(100, 110):
+            p = 1.115 + 0.001 * (i - 100)
+            outputs.append(self.engine.process_bar(self.generate_bar(i, p, p + 0.0005, p - 0.0005, p + 0.0003)))
+        first = next(a for a in self._alerts(outputs) if a[0] >= 100)
+        self.assertEqual(first[1:], ("BOS", "BULLISH"))
+        self.assertEqual(self.engine.active_trend, 1)
+        last = outputs[-1]
+        self.assertTrue(last["allow_long"])
+        self.assertFalse(last["allow_short"])
+        self.assertFalse(last["prefer_mean_reversion"])
+
+    def test_bos_fires_once_per_swing(self):
+        outputs = [self.engine.process_bar(b) for b in self._range_bars(130)]
+        # Monotonic rally: no new swing high is confirmed, so only one BOS is allowed.
+        for i in range(130, 160):
+            p = 1.115 + 0.001 * (i - 130)
+            outputs.append(self.engine.process_bar(self.generate_bar(i, p, p + 0.0005, p - 0.0005, p + 0.0003)))
+        rally_alerts = [a for a in self._alerts(outputs) if a[0] >= 130]
+        self.assertEqual(len(rally_alerts), 1)
+        self.assertEqual(rally_alerts[0][1:], ("BOS", "BULLISH"))
+
+    @staticmethod
+    def _up_down_up(i):
+        """Swinging path: uptrend to bar 300, downtrend to 450, uptrend after."""
+        return (1.10 + 0.01 * np.sin(i / 15.0)
+                + 0.0001 * min(i, 300)
+                - 0.0002 * min(max(0, i - 300), 150)
+                + 0.0003 * max(0, i - 450))
+
+    def test_choch_is_reachable_and_reverses_trend(self):
+        outputs = []
+        trends = set()
+        for i in range(600):
+            c = self._up_down_up(i)
+            outputs.append(self.engine.process_bar(self.generate_bar(i, c, c + 0.001, c - 0.001, c)))
+            trends.add(self.engine.active_trend)
+        kinds = {(a[1], a[2]) for a in self._alerts(outputs)}
+        self.assertIn(("CHoCH", "BEARISH"), kinds)
+        self.assertIn(("CHoCH", "BULLISH"), kinds)
+        self.assertTrue({1, -1}.issubset(trends))
+
+    def test_choch_alert_matches_trend_transition(self):
+        previous = self.engine.active_trend
+        choch_count = 0
+        for i in range(600):
+            c = self._up_down_up(i)
+            out = self.engine.process_bar(self.generate_bar(i, c, c + 0.001, c - 0.001, c))
+            current = self.engine.active_trend
+            if out and out.get("alert", {}).get("type") == "CHoCH":
+                choch_count += 1
+                expected = 1 if out["alert"]["direction"] == "BULLISH" else -1
+                self.assertEqual(previous, -expected)
+                self.assertEqual(current, expected)
+            elif current != previous:
+                # The only non-CHoCH trend change allowed is initiation from RANGE via BOS.
+                self.assertEqual(previous, 0)
+                self.assertEqual(out["alert"]["type"], "BOS")
+            previous = current
+        self.assertGreaterEqual(choch_count, 2)
+
+    def test_hmm_no_underflow_when_features_far_from_means(self):
+        A = (np.eye(6) * 0.9 + 0.1 / 6).tolist()
+        means = (np.ones((6, 6)) * 50.0)
+        means[0] = np.ones(6) * 60.0 # Regime 0 is much further from the features
+        params = {'A': A, 'means': means.tolist(), 'covs': [(np.eye(6) * 0.01).tolist() for _ in range(6)]}
+        engine = MStructEngine(tick_size=0.0001, hmm_params=params)
+        result = None
+        for i in range(110):
+            x = 1.10 + 0.0005 * i
+            result = engine.process_bar(self.generate_bar(i, x, x + 0.001, x - 0.001, x))
+        belief = np.array(result["belief_vector"])
+        self.assertTrue(np.all(np.isfinite(belief)))
+        self.assertAlmostEqual(belief.sum(), 1.0)
+        # Previously all likelihoods underflowed to 0 and the belief collapsed to uniform.
+        self.assertFalse(np.allclose(belief, 1.0 / 6.0))
+        self.assertLess(belief[0], 1e-6)
+        self.assertNotEqual(result["regime_label"], "UPTREND")
+
+    def test_hmm_log_space_matches_direct_formula(self):
+        rng = np.random.default_rng(7)
+        A = (np.eye(6) * 0.7 + 0.3 / 6)
+        means = rng.normal(0.0, 0.5, (6, 6))
+        covs = [np.eye(6) * (0.5 + 0.1 * k) for k in range(6)]
+        engine = MStructEngine(tick_size=0.0001, hmm_params={'A': A.tolist(), 'means': means.tolist(), 'covs': [c.tolist() for c in covs]})
+        engine.pi = np.full(6, 1.0 / 6.0)
+        f = rng.normal(0.0, 0.5, 6)
+
+        pred = engine.pi @ A
+        direct = np.array([
+            np.exp(-0.5 * (f - means[k]) @ np.linalg.inv(covs[k]) @ (f - means[k]))
+            / np.sqrt((2 * np.pi) ** 6 * np.linalg.det(covs[k]))
+            for k in range(6)
+        ]) * pred
+        direct = np.clip(direct / direct.sum(), 1e-10, 1.0)
+        direct = direct / direct.sum()
+
+        engine._hmm_step(f)
+        np.testing.assert_allclose(engine.pi, direct, rtol=1e-9, atol=1e-12)
+
 if __name__ == '__main__':
     unittest.main()
